@@ -14,7 +14,7 @@
         "eslint": "^10.17.0",
         "express": "^4.21.2",
         "firebase": "^13.5.1",
-        "lucide-react": "^0.546.0",
+        "lucide-react": "^1.93.0",
         "motion": "^15.0.3",
         "papaparse": "^5.7.2",
         "pg": "^8.23.1",
@@ -870,7 +870,7 @@
 
     "lru-cache": ["lru-cache@11.6.0", "", {}, "sha512-YkzBl7mf6lJnQyG73hQg/cP4ScPVne3glI5MWlBRdHawpugolNHSQE6hQQ98JhSLldiMpC0JC38DUgZsKqXrDQ=="],
 
-    "lucide-react": ["lucide-react@0.546.0", "", { "peerDependencies": { "react": "^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0" } }, "sha512-Z94u6fKT43lKeYHiVyvyR8fT7pwCzDu7RyMPpTvh054+xahSgj4HFQ+NmflvzdXsoAjYGdCguGaFKYuvq0ThCQ=="],
+    "lucide-react": ["lucide-react@1.93.0", "", { "peerDependencies": { "@types/react": "*", "react": "^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0" }, "optionalPeers": ["@types/react"] }, "sha512-/G3G0jHhAYLAvx693YoDupWHSZlheTIF66t25dnhxi8vfd2DrT6DcsuF1toZyst6iQLLGDp15Q6PKDb7tdwoyQ=="],
 
     "lz-string": ["lz-string@1.5.0", "", { "bin": { "lz-string": "bin/bin.js" } }, "sha512-h5bgJWpxJNswbU7qCrV0tIKQCaS3blPDrqKWx+QxzuzL1zGUzij9XCWLrSLsJPu5t+eWA/ycetzYAO5IOMcWAQ=="],
 
