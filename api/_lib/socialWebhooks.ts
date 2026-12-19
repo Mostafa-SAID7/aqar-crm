@@ -11,12 +11,15 @@
  */
 import { randomUUID } from 'node:crypto';
 import { getDbPool } from './db.js';
-import { completeOAuth, oauthRetryUrl } from './socialAccounts.js';
+import { completeOAuth, consumeOAuthState, oauthRetryUrl, registerOAuthState, type OAuthStateStore } from './socialAccounts.js';
 import { verifyWebhookSignature } from './socialGraph.js';
 import { storeWhatsappEvents } from './channels.js';
 import { storeLinkedMetaDm, type MetaDmEvent } from './metaChatbotChannel.js';
 
-export async function handleMetaOauth(query: Record<string, string | string[] | undefined>): Promise<{
+export async function handleMetaOauth(
+  query: Record<string, string | string[] | undefined>,
+  stateStore?: OAuthStateStore,
+): Promise<{
   status: number;
   body: unknown;
   redirectTo?: string;
@@ -40,13 +43,26 @@ export async function handleMetaOauth(query: Record<string, string | string[] | 
   const code = read('code');
   const state = read('state');
   if (error) {
-    // One ungrantable scope fails Meta's whole dialog. When Meta names the scopes, drop them and
-    // send him back to the dialog for the rest: that costs one feature instead of the connection.
+    // Consume the callback state before either refusing or issuing a fresh retry state.
+    // A failed/replayed callback must never leave the original state reusable.
     const retry = state ? oauthRetryUrl(state, error) : null;
-    if (retry) return { status: 400, body: { code: 'scope_retry', error }, redirectTo: retry };
+    const consumed = state ? await consumeOAuthState(state, stateStore) : null;
+    if (retry && consumed) {
+      const nextState = new URL(retry).searchParams.get('state');
+      if (!nextState || !await registerOAuthState(nextState, stateStore)) {
+        return failed(503, 'oauth_state_store_unavailable', 'The connection could not be retried safely. Start again.');
+      }
+      return { status: 400, body: { code: 'scope_retry', error }, redirectTo: retry };
+    }
+    if (state && !consumed) {
+      return failed(400, 'bad_state', 'This connection link is expired, invalid, or already used. Start again.');
+    }
     return failed(400, read('error') === 'access_denied' ? 'oauth_cancelled' : 'meta_error', error);
   }
-  if (!code || !state) return failed(400, 'missing', 'Meta returned no code.');
+  if (!code || !state) {
+    if (state) await consumeOAuthState(state, stateStore);
+    return failed(400, 'missing', 'Meta returned no code.');
+  }
   const result = await completeOAuth(state, code);
   if (result.status === 200 && appUrl) {
     return { status: 200, body: result.body, redirectTo: `${appUrl}/social?connected=1` };

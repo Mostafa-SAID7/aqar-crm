@@ -10,7 +10,7 @@
  *   - a pasted page token, which is how a page he administers can be connected today, before the
  *     review, because a page token minted for a page the user administers works at Standard Access.
  */
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { getDbPool, type AuthUser, type DbApiResult } from './db.js';
 import { encryptionConfigured, openSecret, sealSecret } from './secretBox.js';
 import {
@@ -270,32 +270,89 @@ export async function disconnectSocialAccount(user: AuthUser, body: unknown): Pr
  * carries the scopes Meta has already refused for this connection, so a retry asks for the rest
  * instead of walking into the same refusal again.
  */
+type OAuthStatePayload = {
+  workspaceId: string;
+  accountId: string;
+  dropped: string[];
+  expiresAt: number;
+};
+
+export type OAuthStateStore = {
+  query: (sql: string, params: unknown[]) => Promise<{ rowCount?: number | null }>;
+};
+
 export function signOAuthState(workspaceId: string, accountId: string, dropped: string[] = []): string | null {
   const secret = process.env.META_APP_SECRET;
   if (!secret) return null;
   const stamp = Date.now().toString(36);
-  const body = `${workspaceId}.${accountId}.${stamp}.${dropped.length ? dropped.join(',') : '-'}`;
+  const nonce = randomUUID();
+  const body = `${workspaceId}.${accountId}.${stamp}.${dropped.length ? dropped.join(',') : '-'}.${nonce}`;
   const mac = createHmac('sha256', secret).update(body).digest('base64url');
   return `${Buffer.from(body, 'utf8').toString('base64url')}.${mac}`;
 }
 
-export function readOAuthState(
-  state: string,
-): { workspaceId: string; accountId: string; dropped: string[] } | null {
+export function readOAuthState(state: string): OAuthStatePayload | null {
   const secret = process.env.META_APP_SECRET;
   if (!secret) return null;
-  const [encoded, mac] = state.split('.');
-  if (!encoded || !mac) return null;
-  const body = Buffer.from(encoded, 'base64url').toString('utf8');
+  const [encoded, mac, ...extra] = state.split('.');
+  if (!encoded || !mac || extra.length) return null;
+  let body: string;
+  try {
+    body = Buffer.from(encoded, 'base64url').toString('utf8');
+  } catch {
+    return null;
+  }
   const expected = createHmac('sha256', secret).update(body).digest('base64url');
-  if (expected !== mac) return null;
-  const [workspaceId, accountId, stamp, droppedRaw] = body.split('.');
-  if (!workspaceId || !accountId || !stamp) return null;
-  // A state is good for ten minutes: it is a redirect, not a session.
-  const age = Date.now() - Number.parseInt(stamp, 36);
-  if (!Number.isFinite(age) || age > 10 * 60_000) return null;
+  const actualBytes = Buffer.from(mac);
+  const expectedBytes = Buffer.from(expected);
+  if (actualBytes.length !== expectedBytes.length || !timingSafeEqual(actualBytes, expectedBytes)) return null;
+  const [workspaceId, accountId, stamp, droppedRaw, nonce, ...unexpected] = body.split('.');
+  if (!workspaceId || !accountId || !stamp || !nonce || unexpected.length) return null;
+  // A state is good for ten minutes: it is a redirect, not a session. Future-issued states are invalid.
+  const issuedAt = Number.parseInt(stamp, 36);
+  const age = Date.now() - issuedAt;
+  if (!Number.isFinite(issuedAt) || age < 0 || age > 10 * 60_000) return null;
   const dropped = droppedRaw && droppedRaw !== '-' ? droppedRaw.split(',').filter(Boolean) : [];
-  return { workspaceId, accountId, dropped };
+  return { workspaceId, accountId, dropped, expiresAt: issuedAt + 10 * 60_000 };
+}
+
+function oauthStateHash(state: string): string {
+  return createHash('sha256').update(state).digest('hex');
+}
+
+/** Store only a hash of the signed state; the raw browser credential is never persisted. */
+export async function registerOAuthState(
+  state: string,
+  store: OAuthStateStore = getDbPool(),
+): Promise<boolean> {
+  const parsed = readOAuthState(state);
+  if (!parsed) return false;
+  const result = await store.query(
+    `insert into crm.social_oauth_states
+       (state_hash, workspace_id, account_id, dropped_scopes, expires_at)
+     values ($1, $2, $3, $4, to_timestamp($5 / 1000.0))
+     on conflict (state_hash) do nothing`,
+    [oauthStateHash(state), parsed.workspaceId, parsed.accountId, parsed.dropped, parsed.expiresAt],
+  );
+  return result.rowCount === 1;
+}
+
+/** Atomically consume a state once. Concurrent callbacks can produce only one successful update. */
+export async function consumeOAuthState(
+  state: string,
+  store: OAuthStateStore = getDbPool(),
+): Promise<OAuthStatePayload | null> {
+  const parsed = readOAuthState(state);
+  if (!parsed) return null;
+  const result = await store.query(
+    `update crm.social_oauth_states
+        set consumed_at = now()
+      where state_hash = $1 and workspace_id = $2 and account_id = $3
+        and dropped_scopes = $4::text[] and consumed_at is null and expires_at > now()
+      returning state_hash`,
+    [oauthStateHash(state), parsed.workspaceId, parsed.accountId, parsed.dropped],
+  );
+  return result.rowCount === 1 ? parsed : null;
 }
 
 /** The scopes Meta named in an "Invalid Scopes: ..." refusal, kept to the ones we asked for. */
@@ -351,6 +408,9 @@ export async function oauthStart(user: AuthUser, body: unknown): Promise<DbApiRe
   if (id && !account) return { status: 404, body: { code: 'not_found', error: 'No such account.' } };
   const state = signOAuthState(user.uid, id || 'new');
   if (!state) return { status: 409, body: { code: 'no_app_secret', error: 'META_APP_SECRET is not set.' } };
+  if (!await registerOAuthState(state)) {
+    return { status: 503, body: { code: 'oauth_state_store_unavailable', error: 'The connection could not be started safely. Try again.' } };
+  }
   const url = oauthDialogUrl({
     appId,
     redirectUri: `${appUrl.replace(/\/+$/, '')}/api/social/oauth`,
@@ -366,10 +426,10 @@ export async function oauthStart(user: AuthUser, body: unknown): Promise<DbApiRe
  * has an account row is updated in place rather than duplicated.
  */
 export async function completeOAuth(state: string, code: string, fetcher: typeof fetch = fetch): Promise<DbApiResult> {
-  const parsed = readOAuthState(state);
-  if (!parsed) return { status: 400, body: { code: 'bad_state', error: 'This connection link has expired. Start again.' } };
-  // Checked before Meta is called: a login that ends in a thrown encryption error looks like a broken
-  // app, while this refusal is a thing the owner can be told to fix.
+  const signed = readOAuthState(state);
+  if (!signed) return { status: 400, body: { code: 'bad_state', error: 'This connection link is expired, invalid, or already used. Start again.' } };
+  // Check local encryption readiness before consuming the one-time state, so configuration
+  // failures do not strand a valid browser flow.
   if (!encryptionConfigured()) {
     return {
       status: 409,
@@ -379,6 +439,9 @@ export async function completeOAuth(state: string, code: string, fetcher: typeof
       },
     };
   }
+  const parsed = await consumeOAuthState(state);
+  if (!parsed) return { status: 400, body: { code: 'bad_state', error: 'This connection link is expired, invalid, or already used. Start again.' } };
+  // A consumed state cannot be replayed, even if the provider callback is retried.
   const appId = process.env.META_APP_ID ?? '';
   const appSecret = process.env.META_APP_SECRET ?? '';
   const appUrl = (process.env.APP_URL ?? '').replace(/\/+$/, '');

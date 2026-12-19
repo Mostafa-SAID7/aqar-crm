@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createHmac } from 'node:crypto';
 import { handleMetaOauth } from './socialWebhooks';
-import { completeOAuth, oauthRetryUrl, readOAuthState, refusedScopes, signOAuthState } from './socialAccounts';
+import { completeOAuth, consumeOAuthState, oauthRetryUrl, readOAuthState, registerOAuthState, refusedScopes, signOAuthState, type OAuthStateStore } from './socialAccounts';
 import { REQUIRED_SCOPES, adsRequested } from './socialGraph';
 
 /**
@@ -66,6 +67,53 @@ describe('the Meta OAuth return route', () => {
     const result = await completeOAuth(state as string, 'code-1');
     expect(result.status).toBe(409);
     expect((result.body as { code: string }).code).toBe('no_encryption_key');
+  });
+});
+
+
+describe('single-use signed OAuth state', () => {
+  const previousSecret = process.env.META_APP_SECRET;
+  afterEach(() => {
+    if (previousSecret === undefined) delete process.env.META_APP_SECRET;
+    else process.env.META_APP_SECRET = previousSecret;
+  });
+
+  it('stores only a SHA-256 hash and consumes the state exactly once', async () => {
+    process.env.META_APP_SECRET = 'state-test-secret';
+    const state = signOAuthState('workspace-1', 'account-1') as string;
+    let consumed = false;
+    const store: OAuthStateStore = {
+      query: async (sql, params) => {
+        if (sql.includes('insert into crm.social_oauth_states')) {
+          expect(params[0]).not.toBe(state);
+          expect(String(params[0])).toMatch(/^[a-f0-9]{64}$/);
+          return { rowCount: 1 };
+        }
+        if (sql.includes('update crm.social_oauth_states')) {
+          if (consumed) return { rowCount: 0 };
+          consumed = true;
+          expect(sql).toContain('consumed_at is null');
+          expect(sql).toContain('expires_at > now()');
+          return { rowCount: 1 };
+        }
+        return { rowCount: 0 };
+      },
+    };
+
+    expect(await registerOAuthState(state, store)).toBe(true);
+    expect(await consumeOAuthState(state, store)).toMatchObject({
+      workspaceId: 'workspace-1', accountId: 'account-1', dropped: [],
+    });
+    expect(await consumeOAuthState(state, store)).toBeNull();
+  });
+
+  it('rejects a state issued in the future', () => {
+    process.env.META_APP_SECRET = 'state-test-secret';
+    const future = (Date.now() + 60_000).toString(36);
+    const body = `workspace-1.account-1.${future}.-.${'12345678-1234-4234-8234-123456789abc'}`;
+    const mac = createHmac('sha256', 'state-test-secret').update(body).digest('base64url');
+    const state = `${Buffer.from(body, 'utf8').toString('base64url')}.${mac}`;
+    expect(readOAuthState(state)).toBeNull();
   });
 });
 
@@ -142,15 +190,24 @@ describe('a refused scope does not kill the connection', () => {
     expect(oauthRetryUrl(state, 'Permissions error')).toBeNull();
   });
 
-  it('sends the browser back to the dialog instead of ending on the refusal', async () => {
+  it('sends the browser back to the dialog and rotates the consumed state', async () => {
     configure();
     const state = signOAuthState('workspace-1', 'account-1') as string;
+    const statements: string[] = [];
+    const store: OAuthStateStore = {
+      query: async (sql) => {
+        statements.push(sql);
+        return { rowCount: 1 };
+      },
+    };
     const result = await handleMetaOauth({
       error: 'invalid_scopes',
       error_description: 'Invalid Scopes: read_insights. This message is only shown to developers.',
       state,
-    });
+    }, store);
     expect(result.redirectTo).toContain('/dialog/oauth');
     expect(result.redirectTo).not.toContain('read_insights');
+    expect(statements.some(sql => sql.includes('update crm.social_oauth_states'))).toBe(true);
+    expect(statements.some(sql => sql.includes('insert into crm.social_oauth_states'))).toBe(true);
   });
 });
